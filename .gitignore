@@ -1,0 +1,10 @@
+# --- Run artifacts ---
+slurm-*.out
+__pycache__/
+*.pyc
+
+# --- External data (symlink into modeldata2, machine-specific) ---
+output
+
+# --- One-off memory diagnostic (build dirs + compiled binaries) ---
+.sunlinsol_free_memtest/
