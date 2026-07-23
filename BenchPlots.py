@@ -61,6 +61,11 @@ PARTICLE_ENSEMBLE = ["0001"]
 #               the display_param in this mode.
 SPREAD_MODE = "ensemble"
 POOLED_REPEAT_VALUES = None  # set by configure_experiments when SPREAD_MODE == "repeat"
+# In SPREAD_MODE == "repeat" the spread always pools every config repeat; this
+# selects which single repeat feeds the particle-resolved detail pages
+# (default = first config repeat; overridable via --n_repeat). Ignored in
+# ensemble mode.
+DETAIL_REPEAT = None
 
 # Worker processes for the per-cell data-loading phase (CLI: --jobs; the driver
 # passes Ncore). 1 = serial (identical to legacy behavior).
@@ -712,7 +717,7 @@ def selected_species_groups():
 
 def configure_experiments():
     global PARAMETER_VALUES, DISPLAY_VALUES, FIXED_PARAM_SELECTION, CASE_LOOKUP, CONFIG_SOURCE
-    global PLOT_SPECIES_GROUPS, chi_list, POOLED_REPEAT_VALUES
+    global PLOT_SPECIES_GROUPS, chi_list, POOLED_REPEAT_VALUES, DETAIL_REPEAT
 
     config = read_experiment_config()
     PARAMETER_VALUES = parameter_values_from_config(config)
@@ -727,16 +732,23 @@ def configure_experiments():
     DISPLAY_VALUES = list(PARAMETER_VALUES[DISPLAY_PARAM])
     FIXED_PARAM_SELECTION = {}
     POOLED_REPEAT_VALUES = None
+    DETAIL_REPEAT = None
     for name, values in PARAMETER_VALUES.items():
         if name in ["chi", DISPLAY_PARAM]:
             continue
         if name == "n_repeat" and SPREAD_MODE == "repeat":
-            # Pool repeats instead of pinning one; an explicit --n_repeat N
-            # restricts the pool to that single repeat (zero-width band).
-            if "n_repeat" in FIXED_PARAM_VALUES:
-                POOLED_REPEAT_VALUES = [str(FIXED_PARAM_VALUES["n_repeat"])]
-            else:
-                POOLED_REPEAT_VALUES = [str(value) for value in values]
+            # The spread always pools every config repeat. --n_repeat instead
+            # selects which single repeat feeds the particle-resolved detail
+            # pages (default = first config repeat).
+            repeat_values = [str(value) for value in values]
+            POOLED_REPEAT_VALUES = repeat_values
+            DETAIL_REPEAT = str(FIXED_PARAM_VALUES.get("n_repeat", repeat_values[0]))
+            if DETAIL_REPEAT not in repeat_values:
+                raise ValueError(
+                    "detail repeat %s (from --n_repeat) is not among the config "
+                    "n_repeat values %s; pass --n_repeat with one of them."
+                    % (DETAIL_REPEAT, repeat_values)
+                )
             continue
         FIXED_PARAM_SELECTION[name] = str(FIXED_PARAM_VALUES.get(name, values[0]))
 
@@ -756,6 +768,15 @@ def display_value_label(display_value):
     return "%s=%s" % (DISPLAY_PARAM, display_value)
 
 
+def detail_member_label(member_id):
+    """Label a particle-resolved detail page. In repeat mode the pages come
+    from a specific repeat (DETAIL_REPEAT), so tag it to avoid confusion with
+    the pooled spread."""
+    if SPREAD_MODE == "repeat" and DETAIL_REPEAT is not None:
+        return "repeat%s/%s" % (DETAIL_REPEAT, member_id)
+    return str(member_id)
+
+
 def fixed_params_text(prefix = "Fixed: "):
     parts = []
     for name in PARAMETER_ORDER:
@@ -764,7 +785,8 @@ def fixed_params_text(prefix = "Fixed: "):
         if name in FIXED_PARAM_SELECTION:
             parts.append("%s=%s" % (name, FIXED_PARAM_SELECTION[name]))
     if POOLED_REPEAT_VALUES is not None:
-        parts.append("n_repeat=pooled(%s)" % ",".join(POOLED_REPEAT_VALUES))
+        parts.append("n_repeat=spread pooled(%s) detail(repeat%s)"
+                     % (",".join(POOLED_REPEAT_VALUES), DETAIL_REPEAT))
     if not parts:
         return prefix + "none"
     return prefix + ", ".join(parts)
@@ -794,16 +816,17 @@ def build_pdf_page_titles(particle_members):
                 "Multi-ensemble frozen INP: %s, chi=%s" % (display_label, chi_label)
             )
     for member_id in particle_members:
+        member_label = detail_member_label(member_id)
         for display_value in DISPLAY_VALUES:
             page_titles.append(
                 "Species ratio: ensemble %s, %s"
-                % (member_id, display_value_label(display_value))
+                % (member_label, display_value_label(display_value))
             )
         page_titles.extend(
             [
-                "Droplet curves: ensemble %s" % member_id,
-                "Ice diameter curves: ensemble %s" % member_id,
-                "Ice shape curves: ensemble %s" % member_id,
+                "Droplet curves: ensemble %s" % member_label,
+                "Ice diameter curves: ensemble %s" % member_label,
+                "Ice shape curves: ensemble %s" % member_label,
             ]
         )
     return page_titles
@@ -1238,9 +1261,10 @@ def compute_exp(display_value, chi):
 
 
 def compute_exp_pooled_repeats(display_value, chi):
-    """SPREAD_MODE == 'repeat': pool every repeat's members; the band comes
-    from the spread across per-repeat member means. Particle-resolved pages
-    keep using the first available repeat only."""
+    """SPREAD_MODE == 'repeat': the aggregate/summary pages pool every config
+    repeat (the band = spread across per-repeat member means), while the
+    particle-resolved detail pages use the single DETAIL_REPEAT (default first
+    config repeat, selectable via --n_repeat)."""
     per_repeat_output_lists = []
     first_case = None
     for repeat_value in POOLED_REPEAT_VALUES:
@@ -1258,7 +1282,7 @@ def compute_exp_pooled_repeats(display_value, chi):
             [compute_exp_file(file_path) for file_path in file_paths]
         )
         if first_case is None:
-            first_case = (repeat_value, caseName, case_dir, file_paths)
+            first_case = (caseName, case_dir)
 
     if not per_repeat_output_lists:
         raise FileNotFoundError(
@@ -1266,24 +1290,41 @@ def compute_exp_pooled_repeats(display_value, chi):
             % (display_value_label(display_value), chi_key(chi), ",".join(POOLED_REPEAT_VALUES))
         )
 
-    first_repeat_value, caseName, case_dir, first_file_paths = first_case
     all_outputs = [member for output_list in per_repeat_output_lists for member in output_list]
-    particle_files = find_particle_files(case_dir)
+
+    # Particle-resolved detail pages come from the DETAIL_REPEAT case, not the
+    # pool. If that repeat is missing for this cell the aggregate pages still
+    # render; only the particle pages go blank here.
+    particle_files = {}
+    try:
+        detail_caseName = compute_case_name(display_value, chi, n_repeat_value = DETAIL_REPEAT)
+        detail_dir = OutDir / detail_caseName
+        particle_files = find_particle_files(detail_dir)
+    except (KeyError, FileNotFoundError) as exc:
+        print(
+            "Warning: detail repeat %s unavailable for %s chi=%s (%s); "
+            "particle pages blank for this cell."
+            % (DETAIL_REPEAT, display_value_label(display_value), chi_key(chi), exc)
+        )
+        detail_caseName, detail_dir = first_case
+    detail_members = sorted(particle_files.keys())
 
     case_parameters = build_case_parameters(
-        display_value, chi, n_repeat_value = first_repeat_value
+        display_value, chi, n_repeat_value = DETAIL_REPEAT
     )
-    case_parameters["n_repeat"] = "pooled(%s)" % ",".join(POOLED_REPEAT_VALUES)
+    case_parameters["n_repeat"] = "spread(pooled %s);detail(repeat%s)" % (
+        ",".join(POOLED_REPEAT_VALUES), DETAIL_REPEAT
+    )
 
     output = all_outputs[0].copy()
     output.update(compute_bin_stats(all_outputs))
     output["computational_particle_counts"] = aggregate_computational_particle_counts(all_outputs)
     output["is_ensemble"] = len(all_outputs) > 1
-    output["members"] = [particle_member_from_file(file_path) for file_path in first_file_paths]
-    output["particle_members_available"] = sorted(particle_files.keys())
+    output["members"] = detail_members
+    output["particle_members_available"] = detail_members
     output["particle_member"] = None
-    output["caseName"] = caseName
-    output["case_dir"] = str(case_dir)
+    output["caseName"] = detail_caseName
+    output["case_dir"] = str(detail_dir)
     output["case_params"] = case_parameters
     output["display_param"] = DISPLAY_PARAM
     output["display_value"] = str(display_value)
@@ -2386,8 +2427,9 @@ def main(argv = None):
         objBench.change_pageSize((11, 16))
         n_members = len(particle_members)
         for member_index, member_id in enumerate(particle_members, start = 1):
-            print("Drawing particle ensemble %s (%d/%d)..." % (member_id, member_index, n_members), flush = True)
-            page_label = "particle ensemble %s" % member_id
+            member_label = detail_member_label(member_id)
+            print("Drawing particle ensemble %s (%d/%d)..." % (member_label, member_index, n_members), flush = True)
+            page_label = "particle ensemble %s" % member_label
             member_data_exps = load_particle_experiments(member_id, data_exps, particle_file_maps)
             for display_value in DISPLAY_VALUES:
                 draw_chi_species_ratio(display_value = display_value, fig = objBench.cfig, data_exps = member_data_exps, page_label = page_label)
@@ -2400,7 +2442,7 @@ def main(argv = None):
             draw_ice_phi_curve(fig = objBench.cfig, data_exps = member_data_exps, page_label = page_label)
             objBench.next_page(next(page_title_iter))
             objBench.change_pageSize((11, 16))
-            print("Finished particle ensemble %s (%d/%d)." % (member_id, member_index, n_members), flush = True)
+            print("Finished particle ensemble %s (%d/%d)." % (member_label, member_index, n_members), flush = True)
         objBench.validate_page_plan()
     finally:
         objBench.close()
