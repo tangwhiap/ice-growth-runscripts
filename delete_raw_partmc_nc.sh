@@ -14,6 +14,8 @@ usage() {
     echo
     echo "Default mode is preview only. Add --execute to delete matching files."
     echo "Only files named freezing_part_0*_00*.nc in one-level case directories are targeted."
+    echo "The first output frame of each ensemble (freezing_part_*_00000001.nc) is kept"
+    echo "as a metadata safety net."
 }
 
 die() {
@@ -104,9 +106,13 @@ while IFS= read -r -d '' case_dir; do
 
     case_count=$((case_count + 1))
     matches=()
+    # Deletable raw files; keep this pattern in sync with delete_case_raw in
+    # loop_drop_ice_run.sh and RAW_DELETE_GLOB/RAW_KEEP_GLOB in
+    # process_iceGrowth.py. The first frame of each ensemble is kept.
     while IFS= read -r -d '' file_name; do
         matches+=("$file_name")
-    done < <(find "$case_dir" -maxdepth 1 -type f -name 'freezing_part_0*_00*.nc' -print0 | sort -z)
+    done < <(find "$case_dir" -maxdepth 1 -type f -name 'freezing_part_0*_00*.nc' \
+        ! -name 'freezing_part_*_00000001.nc' -print0 | sort -z)
 
     file_count=${#matches[@]}
     if (( file_count > 0 )); then
@@ -120,7 +126,8 @@ while IFS= read -r -d '' case_dir; do
         if (( Execute == 1 )); then
             (
                 cd "$case_dir"
-                /bin/rm -f -- freezing_part_0*_00*.nc
+                find . -maxdepth 1 -type f -name 'freezing_part_0*_00*.nc' \
+                    ! -name 'freezing_part_*_00000001.nc' -delete
             )
         fi
     fi

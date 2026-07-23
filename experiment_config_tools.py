@@ -36,7 +36,11 @@ PARAMETER_ORDER = [
     "n_repeat",
 ]
 NON_REPEAT_ORDER = [name for name in PARAMETER_ORDER if name != "n_repeat"]
-RUN_OPTION_ORDER = ["n_ensemble", "n_part", "isbin", "isSRJD", "modes_pattern"]
+RUN_OPTION_ORDER = ["n_ensemble", "n_part", "isbin", "isSRJD", "modes_pattern", "delete_raw"]
+# delete_raw is optional in stored configs (older experiments predate it) and
+# defaults to "F"; every other run option must be present.
+REQUIRED_RUN_OPTIONS = [name for name in RUN_OPTION_ORDER if name != "delete_raw"]
+PIPELINE_STATES = ["RUN_INCOMPLETE", "POSTPROC_INCOMPLETE", "RAW_REMAINING", "DONE"]
 CASE_NAME_TEMPLATE = (
     "chis_{chi}_{BackType}_{species1}_{species2}_Dp{Dp}_sigma{log10sigma}_"
     "N{Nconc}_A{A_ratio}_w{vertical_w}_repeat{n_repeat}"
@@ -127,7 +131,7 @@ def validate_run_options(config: dict[str, object]) -> dict[str, object]:
     if not isinstance(raw_options, dict):
         raise SystemExit("ERROR: experiment_config is missing run_options")
 
-    missing = [name for name in RUN_OPTION_ORDER if name not in raw_options]
+    missing = [name for name in REQUIRED_RUN_OPTIONS if name not in raw_options]
     if missing:
         raise SystemExit(
             "ERROR: experiment_config run_options is missing required field(s): %s"
@@ -161,7 +165,13 @@ def validate_run_options(config: dict[str, object]) -> dict[str, object]:
             "ERROR: experiment_config run_options.modes_pattern must not contain tabs or newlines"
         )
 
-    return {name: raw_options[name] for name in RUN_OPTION_ORDER}
+    delete_raw = raw_options.get("delete_raw", "F")
+    if delete_raw not in ("T", "F"):
+        raise SystemExit("ERROR: experiment_config run_options.delete_raw must be either 'T' or 'F'")
+
+    options = {name: raw_options[name] for name in REQUIRED_RUN_OPTIONS}
+    options["delete_raw"] = delete_raw
+    return options
 
 
 def command_chi_kind(args: argparse.Namespace) -> None:
@@ -185,6 +195,7 @@ def command_emit_initial_case_records(args: argparse.Namespace) -> None:
         "isbin": args.isbin,
         "isSRJD": args.isSRJD,
         "modes_pattern": args.modes_pattern,
+        "delete_raw": args.delete_raw,
     }
     run_options = validate_run_options({"run_options": run_options})
     parameters = parameters_from_args(args)
@@ -420,6 +431,51 @@ def command_emit_incomplete_postprocess_case_records(args: argparse.Namespace) -
     print("Postprocess restart candidates found: %d" % incomplete_count, file=sys.stderr)
 
 
+def command_emit_case_pipeline_states(args: argparse.Namespace) -> None:
+    """Classify every configured case for the driver's restart state machine.
+
+    Emits one line per case: STATE<TAB>case_name<TAB>param1<TAB>...
+    States: RUN_INCOMPLETE (rerun from scratch), POSTPROC_INCOMPLETE (raw is
+    complete, redo/finish postprocess), RAW_REMAINING (postprocess verified,
+    deletable raw files remain), DONE (nothing to do).
+    """
+    from process_iceGrowth import postprocess_output_status, raw_pipeline_status
+
+    out_dir = Path(args.out_dir)
+    config = read_config(Path(args.config_path))
+
+    state_counts = {state: 0 for state in PIPELINE_STATES}
+    for case in config.get("cases", []):
+        case_name, case_parameters = validate_case_record(case)
+        log_path = out_dir / case_name / "run.log"
+
+        if not log_path.exists() or not success_line(last_meaningful_line(log_path)):
+            state = "RUN_INCOMPLETE"
+        else:
+            status = postprocess_output_status(case_name, str(out_dir))
+            try:
+                raw = raw_pipeline_status(case_name, str(out_dir))
+            except Exception:
+                raw = {"raw_complete_for_postprocess": False, "n_deletable": 0}
+
+            if status.get("complete"):
+                state = "RAW_REMAINING" if raw["n_deletable"] > 0 else "DONE"
+            elif raw["raw_complete_for_postprocess"]:
+                state = "POSTPROC_INCOMPLETE"
+            else:
+                # Run marked successful but the raw set cannot support a
+                # (re)postprocess and outputs are incomplete: unrecoverable
+                # without a full rerun.
+                state = "RUN_INCOMPLETE"
+
+        state_counts[state] += 1
+        values = [state, case_name] + [case_parameters[name] for name in PARAMETER_ORDER]
+        print("\t".join(values))
+
+    summary = ", ".join("%s=%d" % (state, state_counts[state]) for state in PIPELINE_STATES)
+    print("Pipeline states: %s" % summary, file=sys.stderr)
+
+
 def command_emit_run_options(args: argparse.Namespace) -> None:
     config = read_config(Path(args.config_path))
     run_options = validate_run_options(config)
@@ -463,6 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
     initial.add_argument("modes_pattern")
     initial.add_argument("n_ensemble", type=int)
     initial.add_argument("n_part", type=float)
+    initial.add_argument("delete_raw", choices=["T", "F"])
     add_parameter_list_args(initial)
     initial.set_defaults(func=command_emit_initial_case_records)
 
@@ -483,6 +540,11 @@ def build_parser() -> argparse.ArgumentParser:
     incomplete_postprocess.add_argument("out_dir")
     incomplete_postprocess.add_argument("config_path")
     incomplete_postprocess.set_defaults(func=command_emit_incomplete_postprocess_case_records)
+
+    pipeline_states = subparsers.add_parser("emit-case-pipeline-states")
+    pipeline_states.add_argument("out_dir")
+    pipeline_states.add_argument("config_path")
+    pipeline_states.set_defaults(func=command_emit_case_pipeline_states)
 
     run_options = subparsers.add_parser("emit-run-options")
     run_options.add_argument("config_path")
