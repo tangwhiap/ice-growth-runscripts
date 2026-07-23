@@ -38,7 +38,10 @@ FIXED_PARAM_VALUES = {
     "BackType": "lowCCN",
     #"A_ratio": "0.1",
 }
-EXPERIMENT_CONFIG_PATH = None
+# Optional override (also settable via the environment): path to an
+# experiment_config.json. When set, OutDir is derived from its parent
+# directory so a non-default driver OutDir works for plotting too.
+EXPERIMENT_CONFIG_PATH = os.environ.get("EXPERIMENT_CONFIG_PATH") or None
 
 plot_chi_list = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
 
@@ -196,6 +199,9 @@ def apply_cli_overrides(argv = None):
     if args.exp_name is not None:
         ExpName = clean_cli_value(args.exp_name)
         OutDir = OutDir.parent / ExpName
+
+    if EXPERIMENT_CONFIG_PATH is not None:
+        OutDir = Path(EXPERIMENT_CONFIG_PATH).parent
 
     if args.display_param is not None:
         DISPLAY_PARAM = clean_cli_value(args.display_param)
@@ -941,8 +947,21 @@ def finite_log10(values):
     return np.log10(values[np.isfinite(values) & (values > 0)])
 
 
+# Variables compute_exp_file needs from every iceGrowth file (v1 and v2).
+REQUIRED_ICEGROWTH_VARIABLES = [
+    "time", "temperature", "RH", "Dp", "n_conc", "frozen",
+    "aero_particle_modes", "species", "modes", "aero_mass", "phi",
+]
+
+
 def compute_exp_file(file_path):
     with xr.open_dataset(file_path) as ds:
+        missing = [name for name in REQUIRED_ICEGROWTH_VARIABLES if name not in ds]
+        if missing:
+            raise KeyError(
+                "iceGrowth file %s is missing required variable(s): %s"
+                % (file_path, ", ".join(missing))
+            )
         Ns = ds.sizes["species"]
         timeList = ds.time.values
         temperature = ds.temperature.values
